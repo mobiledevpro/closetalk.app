@@ -1,0 +1,81 @@
+name: Create Release Tag
+
+# Reads the app version from gradle/libs.versions.toml, creates the matching
+# 'v1.2.3-build-4' tag on the latest commit of main and starts 'Deploy Release' for it.
+on:
+  # Run manually from the Actions tab
+  workflow_dispatch:
+
+permissions:
+  contents: write # create the tag
+  actions: write # start the Deploy Release workflow
+
+concurrency:
+  group: create-release-tag
+
+jobs:
+  create-release-tag:
+    runs-on: ubuntu-latest
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSIONS_PATH: ./gradle/libs.versions.toml
+      RELEASE_NOTES_PATH: ./doc/RELEASE_NOTES.md
+
+    steps:
+      - name: Check the workflow runs on main
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Release tags can only be created from main, not from ${GITHUB_REF}"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Read app version
+        run: |
+          # Drop the pre-release suffix: '0.1.0-alpha-13' -> '0.1.0'
+          VERSION_NAME=$(sed -n 's/^app-version-name *= *"\([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p' "${VERSIONS_PATH}")
+          VERSION_CODE=$(sed -n 's/^app-version-code *= *"\([^"]*\)".*/\1/p' "${VERSIONS_PATH}")
+          TAG_NAME="v${VERSION_NAME}-build-${VERSION_CODE}"
+
+          if ! [[ "${TAG_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-build-[0-9]+$ ]]; then
+            echo "::error::Unexpected tag name '${TAG_NAME}', check ${VERSIONS_PATH}"
+            exit 1
+          fi
+
+          echo "Tag name: ${TAG_NAME}"
+          echo "TAG_NAME=${TAG_NAME}" >> "${GITHUB_ENV}"
+
+      - name: Check Release Notes are not empty
+        run: |
+          # Same section lookup as in create-release-notes.yml
+          NOTES=$(sed -n "/## ${TAG_NAME}/,/##/p" "${RELEASE_NOTES_PATH}" | sed '1d;$d')
+
+          if [ -z "${NOTES//[[:space:]]/}" ]; then
+            echo "::error::No release notes for ${TAG_NAME} in ${RELEASE_NOTES_PATH}"
+            exit 1
+          fi
+
+          echo "${NOTES}"
+
+      - name: Create tag
+        run: |
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG_NAME}")" ]; then
+            echo "::error::Tag ${TAG_NAME} already exists. Update the app version in ${VERSIONS_PATH} first."
+            exit 1
+          fi
+
+          git tag "${TAG_NAME}" "${GITHUB_SHA}"
+          git push origin "refs/tags/${TAG_NAME}"
+
+      # Tags pushed with GITHUB_TOKEN don't trigger other workflows,
+      # so Deploy Release has to be started explicitly.
+      - name: Start Deploy Release
+        run: |
+          if ! gh workflow run deploy.yml --ref "${TAG_NAME}"; then
+            echo "::error::${TAG_NAME} was created, but Deploy Release didn't start. Run it manually and select this tag."
+            exit 1
+          fi
+
+          echo "Created \`${TAG_NAME}\` on ${GITHUB_SHA} and started Deploy Release." >> "${GITHUB_STEP_SUMMARY}"
